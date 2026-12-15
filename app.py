@@ -1,20 +1,17 @@
 import re
 from concurrent.futures import ThreadPoolExecutor
-from io import BytesIO
 from urllib.parse import urljoin
 
 import pandas as pd
 import requests
 import streamlit as st
 from bs4 import BeautifulSoup
-from PIL import Image
 
 st.set_page_config(page_title="Image Alt Tag Checker", page_icon="🖼️", layout="wide")
 
 GENERIC = {"image", "img", "photo", "picture", "pic", "graphic", "banner", "logo", "icon", "untitled"}
 FILE_LIKE = re.compile(r"\.(jpe?g|png|gif|webp|svg|avif|bmp)$|^(img|dsc|image)[-_ ]?\d+", re.I)
 MAX_ALT = 125
-MAX_DOWNLOAD = 8 * 1024 * 1024  # skip size measuring for files above 8 MB
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AltTagChecker/1.0)"}
 LAZY_ATTRS = ["data-src", "data-lazy-src", "data-original", "data-lazy", "data-srcset", "srcset", "src"]
 
@@ -39,13 +36,12 @@ def real_src(img) -> str:
 
 
 def evaluate(img) -> tuple[str, str]:
-    if not img.has_attr("alt"):
-        return "Missing", "No alt attribute"
     alt = (img.get("alt") or "").strip()
     decorative = img.get("role") in ("presentation", "none") or img.get("aria-hidden") == "true"
-    if not alt:
-        return ("OK (decorative)", "Empty alt on decorative image") if decorative else (
-            "Empty", "Empty alt - fine only if the image is purely decorative")
+    if not alt:  # attribute absent or empty are treated the same
+        if decorative:
+            return "OK (decorative)", "Marked as decorative"
+        return "Missing alt", "No alt text"
     if alt.lower() in GENERIC:
         return "Poor", f'Generic alt text "{alt}"'
     if FILE_LIKE.search(alt):
@@ -58,24 +54,17 @@ def evaluate(img) -> tuple[str, str]:
 
 
 def measure(url: str) -> dict:
-    """Download an image and return pixel dimensions and file size."""
-    out = {"Width (px)": None, "Height (px)": None, "File size (KB)": None}
+    """Return the image file size in MB (uses Content-Length when available)."""
+    out = {"File size (MB)": None}
     if not url:
         return out
     try:
         with requests.get(url, headers=HEADERS, timeout=10, stream=True) as r:
             r.raise_for_status()
-            declared = int(r.headers.get("Content-Length", 0))
-            if declared > MAX_DOWNLOAD:
-                out["File size (KB)"] = round(declared / 1024, 1)
-                return out
-            data = r.content
-        out["File size (KB)"] = round(len(data) / 1024, 1)
-        try:
-            with Image.open(BytesIO(data)) as im:
-                out["Width (px)"], out["Height (px)"] = im.size
-        except Exception:
-            pass  # e.g. SVG - size in KB still reported
+            size = int(r.headers.get("Content-Length", 0))
+            if not size:  # header missing: download to count bytes
+                size = len(r.content)
+        out["File size (MB)"] = round(size / (1024 * 1024), 3)
     except Exception:
         pass
     return out
@@ -92,7 +81,7 @@ def analyze(html: str, base_url: str, with_size: bool) -> pd.DataFrame:
         rows.append({
             "Preview": urljoin(base_url, src),
             "Status": status,
-            "Alt text": img.get("alt") if img.has_attr("alt") else None,
+            "Alt text": (img.get("alt") or "").strip() or None,
             "Issue": issue,
             "Image URL": urljoin(base_url, src),
         })
@@ -108,12 +97,12 @@ def analyze(html: str, base_url: str, with_size: bool) -> pd.DataFrame:
 
 
 st.title("🖼️ Image Alt Tag Checker")
-st.caption("Enter a website URL to audit every image's alt text and size.")
+st.caption("Enter a website URL to audit every image's alt text and file size.")
 
 col_a, col_b = st.columns([4, 1])
 url = col_a.text_input("Website URL", placeholder="https://example.com")
-with_size = col_b.checkbox("Measure image size", value=True,
-                           help="Downloads each image to read its pixel dimensions and file size (slower).")
+with_size = col_b.checkbox("Measure file size", value=True,
+                           help="Reads each image's file size in MB (slower).")
 
 if st.button("Check page", type="primary") and url:
     if not url.startswith(("http://", "https://")):
@@ -135,12 +124,11 @@ if df is not None:
     else:
         total = len(df)
         ok = int(df.Status.str.startswith("OK").sum())
-        c1, c2, c3, c4, c5 = st.columns(5)
+        c1, c2, c3, c4 = st.columns(4)
         c1.metric("Images", total)
-        c2.metric("Missing alt", int((df.Status == "Missing").sum()))
-        c3.metric("Empty alt", int((df.Status == "Empty").sum()))
-        c4.metric("Poor / Warning", int(df.Status.isin(["Poor", "Warning"]).sum()))
-        c5.metric("OK", ok)
+        c2.metric("Missing alt", int((df.Status == "Missing alt").sum()))
+        c3.metric("Poor / Warning", int(df.Status.isin(["Poor", "Warning"]).sum()))
+        c4.metric("OK", ok)
         st.progress(ok / total, text=f"{ok / total:.0%} of images pass")
 
         f1, f2 = st.columns([2, 1])
@@ -161,6 +149,7 @@ if df is not None:
                 "Preview": st.column_config.ImageColumn("Preview", width="small"),
                 "Image URL": st.column_config.LinkColumn("Image URL"),
                 "Alt text": st.column_config.TextColumn("Alt text", width="large"),
+                "File size (MB)": st.column_config.NumberColumn("File size (MB)", format="%.3f"),
             },
         )
         st.download_button("Download CSV", df.drop(columns=["Preview"]).to_csv(index=False).encode(),

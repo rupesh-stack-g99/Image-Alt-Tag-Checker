@@ -1,6 +1,7 @@
 import re
-from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urljoin
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from html import unescape
+from urllib.parse import urldefrag, urljoin, urlparse
 
 import pandas as pd
 import requests
@@ -11,24 +12,116 @@ st.set_page_config(page_title="Image Alt Tag Checker", page_icon="🖼️", layo
 
 GENERIC = {"image", "img", "photo", "picture", "pic", "graphic", "banner", "logo", "icon", "untitled"}
 FILE_LIKE = re.compile(r"\.(jpe?g|png|gif|webp|svg|avif|bmp)$|^(img|dsc|image)[-_ ]?\d+", re.I)
+SKIP_EXT = re.compile(r"\.(jpe?g|png|gif|webp|svg|avif|pdf|zip|mp4|mp3|css|js|xml|ico|docx?|xlsx?|pptx?)(\?.*)?$", re.I)
 MAX_ALT = 125
+WORKERS = 8
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AltTagChecker/1.0)"}
 LAZY_ATTRS = ["data-src", "data-lazy-src", "data-original", "data-lazy", "data-srcset", "srcset", "src"]
 
 
-def fetch_html(url: str) -> str:
-    r = requests.get(url, headers=HEADERS, timeout=15)
-    r.raise_for_status()
-    return r.text
+# ---------- fetching / crawling ----------
+def host(u: str) -> str:
+    return urlparse(u).netloc.lower().removeprefix("www.")
 
 
+def normalize(u: str) -> str:
+    u, _ = urldefrag(u.strip())
+    p = urlparse(u)
+    if not p.path:
+        u = u + "/" if not p.query else u
+    elif p.path != "/" and p.path.endswith("/"):
+        u = u.replace(p.path, p.path.rstrip("/"), 1)
+    return u
+
+
+def fetch_page(url: str):
+    """Return HTML text, or None if the page can't be fetched or isn't HTML."""
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=15)
+        r.raise_for_status()
+        if "html" not in r.headers.get("Content-Type", "html").lower():
+            return None
+        return r.text
+    except requests.RequestException:
+        return None
+
+
+def sitemap_urls(start: str, limit: int) -> list[str]:
+    p = urlparse(start)
+    root = f"{p.scheme}://{p.netloc}"
+    queue = [root + "/sitemap.xml", root + "/sitemap_index.xml"]
+    try:
+        robots = requests.get(root + "/robots.txt", headers=HEADERS, timeout=10).text
+        for line in robots.splitlines():
+            if line.lower().startswith("sitemap:"):
+                queue.insert(0, line.split(":", 1)[1].strip())
+    except requests.RequestException:
+        pass
+    pages, seen = [], set()
+    while queue and len(pages) < limit and len(seen) < 40:
+        sm = queue.pop(0)
+        if sm in seen:
+            continue
+        seen.add(sm)
+        try:
+            r = requests.get(sm, headers=HEADERS, timeout=15)
+            if r.status_code != 200:
+                continue
+        except requests.RequestException:
+            continue
+        for loc in re.findall(r"<loc>\s*(?:<!\[CDATA\[)?\s*(.*?)\s*(?:\]\]>)?\s*</loc>", r.text, re.S):
+            loc = unescape(loc)
+            if re.search(r"\.xml(\.gz)?(\?.*)?$", loc, re.I):
+                queue.append(loc)  # nested sitemap
+            elif host(loc) == host(start) and not SKIP_EXT.search(loc):
+                pages.append(normalize(loc))
+    return list(dict.fromkeys(pages))[:limit]
+
+
+def crawl(start: str, limit: int, on_progress) -> dict:
+    """Follow internal links breadth-first."""
+    pages, seen, frontier = {}, {normalize(start)}, [normalize(start)]
+    while frontier and len(pages) < limit:
+        batch = frontier[: min(16, limit - len(pages))]
+        frontier = frontier[len(batch):]
+        with ThreadPoolExecutor(WORKERS) as ex:
+            results = list(ex.map(fetch_page, batch))
+        for url, html in zip(batch, results):
+            if not html:
+                continue
+            pages[url] = html
+            on_progress(len(pages), limit)
+            for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
+                link = normalize(urljoin(url, a["href"]))
+                if (urlparse(link).scheme in ("http", "https") and host(link) == host(start)
+                        and not SKIP_EXT.search(link) and link not in seen):
+                    seen.add(link)
+                    frontier.append(link)
+    return pages
+
+
+def collect_pages(start: str, limit: int, on_progress) -> tuple[dict, str]:
+    urls = sitemap_urls(start, limit)
+    if urls:
+        pages = {}
+        with ThreadPoolExecutor(WORKERS) as ex:
+            futures = {ex.submit(fetch_page, u): u for u in urls}
+            for fut in as_completed(futures):
+                if (html := fut.result()):
+                    pages[futures[fut]] = html
+                on_progress(len(pages), len(urls))
+        return pages, "sitemap"
+    return crawl(start, limit, on_progress), "link crawl"
+
+
+# ---------- analysis ----------
 def real_src(img) -> str:
     """Pick the real image URL, ignoring inline data: placeholders used by lazy loaders."""
     for attr in LAZY_ATTRS:
         val = (img.get(attr) or "").strip()
         if not val:
             continue
-        if "srcset" in attr:  # take first candidate: "url 1x, url2 2x"
+        if "srcset" in attr:
             val = val.split(",")[0].strip().split(" ")[0]
         if val and not val.startswith("data:"):
             return val
@@ -53,109 +146,127 @@ def evaluate(img) -> tuple[str, str]:
     return "OK", ""
 
 
-def measure(url: str) -> dict:
-    """Return the image file size in MB (uses Content-Length when available)."""
-    out = {"File size (MB)": None}
-    if not url:
-        return out
+def measure(url: str):
+    """Image file size in MB (uses Content-Length when available)."""
     try:
         with requests.get(url, headers=HEADERS, timeout=10, stream=True) as r:
             r.raise_for_status()
-            size = int(r.headers.get("Content-Length", 0))
-            if not size:  # header missing: download to count bytes
-                size = len(r.content)
-        out["File size (MB)"] = round(size / (1024 * 1024), 3)
+            size = int(r.headers.get("Content-Length", 0)) or len(r.content)
+        return round(size / (1024 * 1024), 3)
     except Exception:
-        pass
-    return out
+        return None
 
 
-def analyze(html: str, base_url: str, with_size: bool) -> pd.DataFrame:
-    soup = BeautifulSoup(html, "html.parser")
+def analyze(pages: dict, with_size: bool, on_progress=lambda *_: None) -> pd.DataFrame:
     rows = []
-    for img in soup.find_all("img"):
-        src = real_src(img)
-        if not src:  # only an inline placeholder or nothing: ignore
-            continue
-        status, issue = evaluate(img)
-        rows.append({
-            "Preview": urljoin(base_url, src),
-            "Status": status,
-            "Alt text": (img.get("alt") or "").strip() or None,
-            "Issue": issue,
-            "Image URL": urljoin(base_url, src),
-        })
+    for page_url, html in pages.items():
+        for img in BeautifulSoup(html, "html.parser").find_all("img"):
+            src = real_src(img)
+            if not src:
+                continue
+            status, issue = evaluate(img)
+            full = urljoin(page_url, src)
+            rows.append({"Preview": full, "Status": status,
+                         "Alt text": (img.get("alt") or "").strip() or None,
+                         "Issue": issue, "Image URL": full, "Page": page_url})
     df = pd.DataFrame(rows)
     if df.empty:
         return df
     df.insert(0, "#", range(1, len(df) + 1))
     if with_size:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            sizes = list(ex.map(measure, df["Image URL"]))
-        df = pd.concat([df, pd.DataFrame(sizes)], axis=1)
+        unique = list(dict.fromkeys(df["Image URL"]))  # measure each image once
+        sizes = {}
+        with ThreadPoolExecutor(WORKERS) as ex:
+            futures = {ex.submit(measure, u): u for u in unique}
+            for i, fut in enumerate(as_completed(futures), 1):
+                sizes[futures[fut]] = fut.result()
+                on_progress(i, len(unique))
+        df["File size (MB)"] = df["Image URL"].map(sizes)
     return df
 
 
-st.title("🖼️ Image Alt Tag Checker")
-st.caption("Enter a website URL to audit every image's alt text and file size.")
+# ---------- UI ----------
+if __name__ == "__main__" or "streamlit" in globals():
+    st.title("🖼️ Image Alt Tag Checker")
+    st.caption("Audit every image's alt text and file size on a page or an entire website.")
 
-col_a, col_b = st.columns([4, 1])
-url = col_a.text_input("Website URL", placeholder="https://example.com")
-with_size = col_b.checkbox("Measure file size", value=True,
-                           help="Reads each image's file size in MB (slower).")
+    mode = st.radio("Scan", ["Single page", "Entire website"], horizontal=True)
+    c1, c2 = st.columns([4, 1])
+    url = c1.text_input("Website URL", placeholder="https://example.com")
+    with_size = c2.checkbox("Measure file size", value=True, help="Reads each image's file size in MB (slower).")
+    max_pages = 1
+    if mode == "Entire website":
+        max_pages = st.slider("Max pages to scan", 10, 500, 50, step=10,
+                              help="Pages are found from sitemap.xml, or by following internal links if there is none.")
 
-if st.button("Check page", type="primary") and url:
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
-    try:
-        with st.spinner("Fetching page and analyzing images..."):
-            html = fetch_html(url)
-            st.session_state["df"] = analyze(html, url, with_size)
-            st.session_state["url"] = url
-    except requests.RequestException as e:
-        st.session_state.pop("df", None)
-        st.error(f"Could not fetch the page: {e}")
+    if st.button("Check", type="primary") and url:
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        bar = st.progress(0.0, text="Starting...")
+        try:
+            if mode == "Single page":
+                html = fetch_page(url)
+                if html is None:
+                    raise requests.RequestException("page could not be fetched or is not HTML")
+                pages, method = {url: html}, "single page"
+            else:
+                bar.progress(0.0, text="Looking for sitemap / crawling pages...")
+                pages, method = collect_pages(
+                    url, max_pages, lambda d, t: bar.progress(min(d / max(t, 1), 1.0), text=f"Fetched {d} pages..."))
+            if not pages:
+                raise requests.RequestException("no pages could be fetched")
+            df = analyze(pages, with_size,
+                         lambda d, t: bar.progress(d / t, text=f"Measuring image sizes ({d}/{t})..."))
+            st.session_state.update(df=df, url=url, n_pages=len(pages), method=method)
+        except requests.RequestException as e:
+            st.session_state.pop("df", None)
+            st.error(f"Could not scan: {e}")
+        bar.empty()
 
-df = st.session_state.get("df")  # kept in session so filters don't wipe results
-if df is not None:
-    st.write(f"Results for **{st.session_state['url']}**")
-    if df.empty:
-        st.info("No images found. (Images injected by JavaScript won't appear in fetched HTML.)")
-    else:
-        total = len(df)
-        ok = int(df.Status.str.startswith("OK").sum())
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Images", total)
-        c2.metric("Missing alt", int((df.Status == "Missing alt").sum()))
-        c3.metric("Poor / Warning", int(df.Status.isin(["Poor", "Warning"]).sum()))
-        c4.metric("OK", ok)
-        st.progress(ok / total, text=f"{ok / total:.0%} of images pass")
+    df = st.session_state.get("df")  # kept in session so filters don't wipe results
+    if df is not None:
+        st.write(f"Results for **{st.session_state['url']}**: {st.session_state['n_pages']} page(s) scanned "
+                 f"via {st.session_state['method']}")
+        if df.empty:
+            st.info("No images found. (Images injected by JavaScript won't appear in fetched HTML.)")
+        else:
+            total = len(df)
+            ok = int(df.Status.str.startswith("OK").sum())
+            m = st.columns(5)
+            m[0].metric("Pages", st.session_state["n_pages"])
+            m[1].metric("Images", total)
+            m[2].metric("Missing alt", int((df.Status == "Missing alt").sum()))
+            m[3].metric("Poor / Warning", int(df.Status.isin(["Poor", "Warning"]).sum()))
+            m[4].metric("OK", ok)
+            st.progress(ok / total, text=f"{ok / total:.0%} of images pass")
 
-        options = sorted(df.Status.unique())
-        st.write("**Filter by status**")
-        cols = st.columns(len(options) + 1)
-        chosen = []
-        for col, status in zip(cols, options):
-            count = int((df.Status == status).sum())
-            if col.checkbox(f"{status} ({count})", value=True, key=f"flt_{status}"):
-                chosen.append(status)
-        query = cols[-1].text_input("Search alt text / URL")
+            options = sorted(df.Status.unique())
+            st.write("**Filter by status**")
+            cols = st.columns(len(options))
+            chosen = [s for col, s in zip(cols, options)
+                      if col.checkbox(f"{s} ({int((df.Status == s).sum())})", value=True, key=f"flt_{s}")]
+            f1, f2 = st.columns(2)
+            page_pick = f1.selectbox("Page", ["All pages"] + sorted(df["Page"].unique()))
+            query = f2.text_input("Search alt text / URL")
 
-        view = df[df.Status.isin(chosen)]
-        if query:
-            q = query.lower()
-            view = view[view["Alt text"].fillna("").str.lower().str.contains(q, regex=False)
-                        | view["Image URL"].str.lower().str.contains(q, regex=False)]
-        st.caption(f"Showing {len(view)} of {total} images")
+            view = df[df.Status.isin(chosen)]
+            if page_pick != "All pages":
+                view = view[view["Page"] == page_pick]
+            if query:
+                q = query.lower()
+                view = view[view["Alt text"].fillna("").str.lower().str.contains(q, regex=False)
+                            | view["Image URL"].str.lower().str.contains(q, regex=False)]
+            st.caption(f"Showing {len(view)} of {total} images")
 
-        st.dataframe(
-            view, use_container_width=True, hide_index=True, row_height=60,
-            column_config={
-                "Preview": st.column_config.ImageColumn("Preview", width="small"),
-                "Image URL": st.column_config.LinkColumn("Image URL"),
-                "Alt text": st.column_config.TextColumn("Alt text", width="large"),
-                "File size (MB)": st.column_config.NumberColumn("File size (MB)", format="%.3f"),
-            },
-        )
-        st.download_button("Download CSV", df.drop(columns=["Preview"]).to_csv(index=False).encode(),
-                           "alt_tag_report.csv", "text/csv")
+            st.dataframe(
+                view, use_container_width=True, hide_index=True, row_height=60,
+                column_config={
+                    "Preview": st.column_config.ImageColumn("Preview", width="small"),
+                    "Image URL": st.column_config.LinkColumn("Image URL"),
+                    "Page": st.column_config.LinkColumn("Page"),
+                    "Alt text": st.column_config.TextColumn("Alt text", width="large"),
+                    "File size (MB)": st.column_config.NumberColumn("File size (MB)", format="%.3f"),
+                },
+            )
+            st.download_button("Download CSV", df.drop(columns=["Preview"]).to_csv(index=False).encode(),
+                               "alt_tag_report.csv", "text/csv")

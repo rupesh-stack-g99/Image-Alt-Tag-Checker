@@ -131,10 +131,15 @@ if df is not None:
         c4.metric("OK", ok)
         st.progress(ok / total, text=f"{ok / total:.0%} of images pass")
 
-        f1, f2 = st.columns([2, 1])
         options = sorted(df.Status.unique())
-        chosen = f1.multiselect("Filter by status", options, default=options)
-        query = f2.text_input("Search alt text / URL")
+        st.write("**Filter by status**")
+        cols = st.columns(len(options) + 1)
+        chosen = []
+        for col, status in zip(cols, options):
+            count = int((df.Status == status).sum())
+            if col.checkbox(f"{status} ({count})", value=True, key=f"flt_{status}"):
+                chosen.append(status)
+        query = cols[-1].text_input("Search alt text / URL")
 
         view = df[df.Status.isin(chosen)]
         if query:

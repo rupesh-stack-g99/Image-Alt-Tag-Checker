@@ -15,6 +15,7 @@ FILE_LIKE = re.compile(r"\.(jpe?g|png|gif|webp|svg|avif|bmp)$|^(img|dsc|image)[-
 SKIP_EXT = re.compile(r"\.(jpe?g|png|gif|webp|svg|avif|pdf|zip|mp4|mp3|css|js|xml|ico|docx?|xlsx?|pptx?)(\?.*)?$", re.I)
 MAX_ALT = 125
 WORKERS = 8
+SAFETY_CAP = 5000  # only stops runaway sites (e.g. endless calendar links); not a normal limit
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; AltTagChecker/1.0)"}
 LAZY_ATTRS = ["data-src", "data-lazy-src", "data-original", "data-lazy", "data-srcset", "srcset", "src"]
 
@@ -46,7 +47,7 @@ def fetch_page(url: str):
         return None
 
 
-def sitemap_urls(start: str, limit: int) -> list[str]:
+def sitemap_urls(start: str) -> list[str]:
     p = urlparse(start)
     root = f"{p.scheme}://{p.netloc}"
     queue = [root + "/sitemap.xml", root + "/sitemap_index.xml"]
@@ -58,7 +59,7 @@ def sitemap_urls(start: str, limit: int) -> list[str]:
     except requests.RequestException:
         pass
     pages, seen = [], set()
-    while queue and len(pages) < limit and len(seen) < 40:
+    while queue and len(seen) < 1000:
         sm = queue.pop(0)
         if sm in seen:
             continue
@@ -75,14 +76,14 @@ def sitemap_urls(start: str, limit: int) -> list[str]:
                 queue.append(loc)  # nested sitemap
             elif host(loc) == host(start) and not SKIP_EXT.search(loc):
                 pages.append(normalize(loc))
-    return list(dict.fromkeys(pages))[:limit]
+    return list(dict.fromkeys(pages))[:SAFETY_CAP]
 
 
-def crawl(start: str, limit: int, on_progress) -> dict:
+def crawl(start: str, on_progress) -> dict:
     """Follow internal links breadth-first."""
     pages, seen, frontier = {}, {normalize(start)}, [normalize(start)]
-    while frontier and len(pages) < limit:
-        batch = frontier[: min(16, limit - len(pages))]
+    while frontier and len(pages) < SAFETY_CAP:
+        batch = frontier[:16]
         frontier = frontier[len(batch):]
         with ThreadPoolExecutor(WORKERS) as ex:
             results = list(ex.map(fetch_page, batch))
@@ -90,7 +91,7 @@ def crawl(start: str, limit: int, on_progress) -> dict:
             if not html:
                 continue
             pages[url] = html
-            on_progress(len(pages), limit)
+            on_progress(len(pages), None)
             for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
                 link = normalize(urljoin(url, a["href"]))
                 if (urlparse(link).scheme in ("http", "https") and host(link) == host(start)
@@ -100,8 +101,8 @@ def crawl(start: str, limit: int, on_progress) -> dict:
     return pages
 
 
-def collect_pages(start: str, limit: int, on_progress) -> tuple[dict, str]:
-    urls = sitemap_urls(start, limit)
+def collect_pages(start: str, on_progress) -> tuple[dict, str]:
+    urls = sitemap_urls(start)
     if urls:
         pages = {}
         with ThreadPoolExecutor(WORKERS) as ex:
@@ -111,7 +112,7 @@ def collect_pages(start: str, limit: int, on_progress) -> tuple[dict, str]:
                     pages[futures[fut]] = html
                 on_progress(len(pages), len(urls))
         return pages, "sitemap"
-    return crawl(start, limit, on_progress), "link crawl"
+    return crawl(start, on_progress), "link crawl"
 
 
 # ---------- analysis ----------
@@ -188,17 +189,12 @@ def analyze(pages: dict, with_size: bool, on_progress=lambda *_: None) -> pd.Dat
 # ---------- UI ----------
 if __name__ == "__main__" or "streamlit" in globals():
     st.title("🖼️ Image Alt Tag Checker")
-    st.caption("Audit every image's alt text and file size on a page or an entire website.")
+    st.caption("Scans every page of a website (via sitemap or internal links) and audits each image's alt text and file size.")
 
-    mode = st.radio("Scan", ["Single page", "Entire website"], horizontal=True)
+    mode = st.radio("Scan", ["Entire website", "Single page"], horizontal=True)
     c1, c2 = st.columns([4, 1])
     url = c1.text_input("Website URL", placeholder="https://example.com")
     with_size = c2.checkbox("Measure file size", value=True, help="Reads each image's file size in MB (slower).")
-    max_pages = 1
-    if mode == "Entire website":
-        max_pages = st.slider("Max pages to scan", 10, 500, 50, step=10,
-                              help="Pages are found from sitemap.xml, or by following internal links if there is none.")
-
     if st.button("Check", type="primary") and url:
         if not url.startswith(("http://", "https://")):
             url = "https://" + url
@@ -211,8 +207,8 @@ if __name__ == "__main__" or "streamlit" in globals():
                 pages, method = {url: html}, "single page"
             else:
                 bar.progress(0.0, text="Looking for sitemap / crawling pages...")
-                pages, method = collect_pages(
-                    url, max_pages, lambda d, t: bar.progress(min(d / max(t, 1), 1.0), text=f"Fetched {d} pages..."))
+                pages, method = collect_pages(url, lambda d, t: bar.progress(
+                    min(d / t, 1.0) if t else d / (d + 50), text=f"Fetched {d} pages" + (f" of {t}" if t else "") + "..."))
             if not pages:
                 raise requests.RequestException("no pages could be fetched")
             df = analyze(pages, with_size,

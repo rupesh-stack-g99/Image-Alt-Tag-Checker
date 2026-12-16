@@ -173,6 +173,10 @@ def analyze(pages: dict, with_size: bool, on_progress=lambda *_: None) -> pd.Dat
     df = pd.DataFrame(rows)
     if df.empty:
         return df
+    # an image reused across the site is listed once (first page found) with a count of pages using it
+    key = ["Image URL", "Alt text"]
+    df["Pages used"] = df.groupby(key, dropna=False)["Page"].transform("nunique")
+    df = df.drop_duplicates(subset=key, keep="first").reset_index(drop=True)
     df.insert(0, "#", range(1, len(df) + 1))
     if with_size:
         unique = list(dict.fromkeys(df["Image URL"]))  # measure each image once
@@ -230,7 +234,7 @@ if __name__ == "__main__" or "streamlit" in globals():
             ok = int(df.Status.str.startswith("OK").sum())
             m = st.columns(5)
             m[0].metric("Pages", st.session_state["n_pages"])
-            m[1].metric("Images", total)
+            m[1].metric("Unique images", total)
             m[2].metric("Missing alt", int((df.Status == "Missing alt").sum()))
             m[3].metric("Poor / Warning", int(df.Status.isin(["Poor", "Warning"]).sum()))
             m[4].metric("OK", ok)
@@ -252,14 +256,15 @@ if __name__ == "__main__" or "streamlit" in globals():
                 q = query.lower()
                 view = view[view["Alt text"].fillna("").str.lower().str.contains(q, regex=False)
                             | view["Image URL"].str.lower().str.contains(q, regex=False)]
-            st.caption(f"Showing {len(view)} of {total} images")
+            st.caption(f"Showing {len(view)} of {total} unique images")
 
             st.dataframe(
                 view, use_container_width=True, hide_index=True, row_height=60,
                 column_config={
                     "Preview": st.column_config.ImageColumn("Preview", width="small"),
                     "Image URL": st.column_config.LinkColumn("Image URL"),
-                    "Page": st.column_config.LinkColumn("Page"),
+                    "Page": st.column_config.LinkColumn("First found on"),
+                    "Pages used": st.column_config.NumberColumn("Pages used", format="%d"),
                     "Alt text": st.column_config.TextColumn("Alt text", width="large"),
                     "File size (MB)": st.column_config.NumberColumn("File size (MB)", format="%.3f"),
                 },

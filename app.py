@@ -13,7 +13,6 @@ st.set_page_config(page_title="Image Alt Tag Checker", page_icon="🖼️", layo
 GENERIC = {"image", "img", "photo", "picture", "pic", "graphic", "banner", "logo", "icon", "untitled"}
 FILE_LIKE = re.compile(r"\.(jpe?g|png|gif|webp|svg|avif|bmp)$|^(img|dsc|image)[-_ ]?\d+", re.I)
 SKIP_EXT = re.compile(r"\.(jpe?g|png|gif|webp|svg|avif|pdf|zip|mp4|mp3|css|js|xml|ico|docx?|xlsx?|pptx?)(\?.*)?$", re.I)
-MAX_ALT = 125
 BROKEN_PREFIX = ("Broken", "Error", "Unreachable")
 WORKERS = 8
 SAFETY_CAP = 5000  # only stops runaway sites (e.g. endless calendar links); not a normal limit
@@ -143,8 +142,6 @@ def evaluate(img) -> tuple[str, str]:
         return "Poor", "Alt text looks like a file name"
     if alt.lower().startswith(("image of", "picture of", "photo of", "graphic of")):
         return "Warning", 'Redundant prefix ("image of" etc.)'
-    if len(alt) > MAX_ALT:
-        return "Warning", f"Alt text is {len(alt)} chars (recommended <= {MAX_ALT})"
     return "OK", ""
 
 
